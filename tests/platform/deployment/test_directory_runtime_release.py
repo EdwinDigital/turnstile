@@ -1,14 +1,12 @@
 from __future__ import annotations
 
-from typing import Any
-
 import pytest
 
 from scripts.deploy import DeploymentError, validate_directory_runtime_release
 from turnstile_core.config import core_runtime_digest
 
 
-def configured() -> dict[str, dict[str, Any]]:
+def configured() -> dict[str, dict[str, str]]:
     return {
         target: {
             "DIRECTORY_SOURCE": "database",
@@ -34,3 +32,20 @@ def test_directory_release_rejects_incompatible_core_before_upload(change: str) 
         del settings["control-plane"]
     with pytest.raises(DeploymentError, match="maintenance update"):
         validate_directory_runtime_release(settings)
+
+
+def test_fresh_directory_requires_live_settings_on_all_three_apps() -> None:
+    settings = configured()
+    settings["api"].update(
+        DIRECTORY_EMPTY_INITIALIZATION_ALLOWED="true", ORGANIZATION_MANAGEMENT_ENABLED="true"
+    )
+    validate_directory_runtime_release(settings, require_initialization=True)
+
+    settings["api"]["ORGANIZATION_MANAGEMENT_ENABLED"] = "false"
+    with pytest.raises(DeploymentError, match="initialization and organization management"):
+        validate_directory_runtime_release(settings, require_initialization=True)
+
+    for app in settings.values():
+        app["DIRECTORY_SOURCE"] = "legacy"
+    with pytest.raises(DeploymentError, match="matching core digest"):
+        validate_directory_runtime_release(settings, require_initialization=True)

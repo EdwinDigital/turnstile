@@ -410,6 +410,8 @@ cp infra/main.parameters.example.json .turnstile/main.parameters.json
 
 Set the resource prefix, resource group, Azure and PostgreSQL regions, APIM publisher email, and `bootstrapOwnerEmail`. New deployments provision a capacity-one `StandardV2` APIM by default. `entraClientId` and `entraAllowedEmailDomains` are optional; password Owner login works without Entra.
 
+The example opts in to initializing the directory for a fresh environment with an empty business database. Both `plan` and `deploy` require an explicit boolean `directoryEmptyInitializationAllowed` on first install. Set it to `false` only if you intend to use legacy mode, where organization and permission management are unavailable. Use the original private state and `.outputs.json` for an existing environment. If the outputs are missing and Azure already has a matching PostgreSQL server, recover the original deployment records before continuing. Follow the [directory upgrade procedure](../plan/organization-management/operations.md#existing-installation) to activate an existing legacy directory.
+
 To run a clean end-to-end deployment without provisioning another APIM service, set all four `existingApimName`, `existingApimResourceGroupName`, `existingApimPrincipalId`, and `existingApimGatewayUrl` values. PostgreSQL and every other platform resource are still created from scratch. The deployment derives environment-unique API, path, product, subscription, logger, diagnostic-setting, and observer Named Value identifiers from `resourcePrefix`, so the shared APIM configuration does not overwrite another Turnstile environment.
 
 Do not add passwords, keys, hashes, or connection strings to this file. The deployment command rejects secure parameter names in the public file.
@@ -449,9 +451,10 @@ The command runs these phases in order:
 5. Deploy the API and Function packages with short-lived Microsoft Entra authentication. Flex Functions use One Deploy, and SCM basic publishing credentials remain disabled.
 6. Provision a Basic ACR and observer App Service on its own Premium v3 plan, build the image remotely, and restart the observer. The default is one `P0v3` worker; set `observerPlanSkuName` and `observerPlanWorkerCount` in the deployment parameters when additional compute or horizontal capacity is required.
 7. Run another no-delete what-if and enable the workers with the observer URL and APIM Named Value.
-8. Verify API health, Function indexing, and real password Owner login.
+8. Read back the live directory settings. In database mode, require the API, Telemetry and Control-plane to use the same directory source and runtime digest.
+9. Verify API health, Function indexing, and real password Owner login. In database mode, use that Owner session to read permission management and, when enabled, check the Owner's organization-management capability and read the organization list.
 
-Generated packages and deployment state remain under `.turnstile/deployments`. The script prints and stores only non-secret Azure outputs.
+Generated packages and deployment state remain under `.turnstile/deployments`. The script stores the non-secret Azure outputs after the infrastructure release so a retry after a failed verification can use the existing environment. Successful verification is required before the script reports completion.
 
 Fresh installations include the fixed `POST /images/generations` operation with a default
 deny policy. Creating the operation does not publish an image model, enable image generation
@@ -609,6 +612,31 @@ does not roll back application packages or migrations and is incompatible with e
 new image functionality. Never clear or reschedule an already effective evidence-v2 cutoff.
 
 ## Verify
+
+Run the same access checks against the saved deployment without redeploying resources or
+registering APIM. Add `--hostname` when a custom domain is configured.
+
+```bash
+uv run python -m scripts.deploy verify --subscription <subscription-id> \
+  --parameters <original-parameters.json> --state <original-state.json> \
+  --hostname <custom-hostname>
+```
+
+The command checks HTTPS health, the served frontend asset, Function indexing, telemetry and
+Observer health, Owner and directory access, Azure APIM identity, the dashboard connection to
+`GET /v1/models`, and the matching APIM registration in Turnstile. It exits with an error when
+registration is missing or conflicts with the expected deployment. A regular `deploy` uses the
+Owner session to register the exact APIM and API from its outputs if the registration is missing,
+and confirms the Managed Gateway by reading it back. Existing matching registrations are reused.
+Both commands check that the registered Gateway has an installed program that can publish models.
+An APIM registration and an empty catalog can coexist with a missing program. If the program check
+fails, complete the initialization or upgrade appropriate to the existing Gateway, then rerun
+`verify`. See [Initialize an existing APIM](configuration.md#initialize-an-existing-apim) for the
+separate workflow that provisions a dedicated API.
+
+After publishing models, repeat `--expect-model DEPLOYMENT_NAME` for each required deployment.
+The verification uses the deployment name to find an enabled Turnstile entry and checks that
+its model alias appears in the authenticated APIM catalog. It fails if either record is missing.
 
 1. Confirm the infrastructure deployment succeeded.
 2. Confirm `/health` returns HTTP 200.
