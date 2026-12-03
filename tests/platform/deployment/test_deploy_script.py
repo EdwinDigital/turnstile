@@ -8,11 +8,12 @@ import stat
 import subprocess
 import sys
 import tomllib
-import urllib.error
+import urllib.request
 import zipfile
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 
+import httpx
 import pytest
 from packaging.tags import cpython_tags
 from packaging.utils import parse_wheel_filename
@@ -45,18 +46,24 @@ from scripts.deploy import (
     observer_source_version,
     owner_credentials_password,
     pip_linux_dependency_command,
+    require_new_postgres_target,
     restart_runtime_apps,
     runtime_release_parameters,
     temporary_parameter_file,
     validate_flex_consumption_capabilities,
     validate_packaged_dependencies,
     validate_postgres_capabilities,
+    verify_apim_model_publication,
+    verify_apim_registration,
+    verify_expected_model_deployments,
     verify_owner_login,
     wait_for_health,
     wait_for_observer_health,
     what_if,
 )
 from scripts.stage_deployment import REPOSITORY_ROOT
+from turnstile_core.config import core_runtime_digest
+from turnstile_core.domain.gateway_targets import ApimTargetTopology, ApimTargetWrite
 
 
 def _parameters(path: Path) -> Path:
@@ -145,6 +152,45 @@ def test_public_parameter_file_rejects_secure_values(tmp_path: Path) -> None:
         DeploymentInputs.load("subscription", path)
 
 
+@pytest.mark.parametrize("value", ["true", 1, None])
+def test_directory_initialization_parameter_requires_boolean(tmp_path: Path, value: object) -> None:
+    path = _parameters(tmp_path / "parameters.json")
+    document = json.loads(path.read_text(encoding="utf-8"))
+    document["parameters"]["directoryEmptyInitializationAllowed"] = {"value": value}
+    path.write_text(json.dumps(document), encoding="utf-8")
+
+    with pytest.raises(
+        DeploymentError, match="directoryEmptyInitializationAllowed must be a boolean"
+    ):
+        DeploymentInputs.load("subscription", path)
+
+
+def test_entra_tenant_parameters_normalize_directory_ids(tmp_path: Path) -> None:
+    path = _parameters(tmp_path / "parameters.json")
+    document = json.loads(path.read_text(encoding="utf-8"))
+    tenant = "494928b8-2aa0-43a8-88d3-a24248b750dd"
+    document["parameters"]["entraAllowedTenantIds"] = {"value": [tenant, tenant.upper()]}
+    path.write_text(json.dumps(document), encoding="utf-8")
+
+    inputs = DeploymentInputs.load("subscription", path)
+    assert inputs.parameters["entraAllowedTenantIds"] == [tenant]
+
+
+@pytest.mark.parametrize("value", ["organizations", ["organizations"], [None]])
+def test_entra_tenant_parameters_reject_invalid_directory_ids(
+    tmp_path: Path, value: object,
+) -> None:
+    path = _parameters(tmp_path / "parameters.json")
+    document = json.loads(path.read_text(encoding="utf-8"))
+    document["parameters"]["entraAllowedTenantIds"] = {"value": value}
+    path.write_text(json.dumps(document), encoding="utf-8")
+
+    with pytest.raises(
+        DeploymentError, match="entraAllowedTenantIds must be an array of tenant UUIDs"
+    ):
+        DeploymentInputs.load("subscription", path)
+
+
 @pytest.mark.parametrize(
     ("name", "value", "message"),
     (
@@ -187,6 +233,33 @@ def test_postgres_preflight_rejects_restricted_region(
 
     with pytest.raises(DeploymentError, match="PostgreSQL 16 is unavailable in eastus2"):
         validate_postgres_capabilities(runner, inputs)
+
+
+@pytest.mark.parametrize("suffix", [None, "explicit"])
+def test_missing_outputs_cannot_initialize_an_existing_postgres_target(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, suffix: str | None,
+) -> None:
+    path = _parameters(tmp_path / "parameters.json")
+    if suffix is not None:
+        document = json.loads(path.read_text(encoding="utf-8"))
+        document["parameters"]["suffix"] = {"value": suffix}
+        path.write_text(json.dumps(document), encoding="utf-8")
+    inputs = DeploymentInputs.load("subscription", path, tmp_path / "state.json")
+    runner = CommandRunner()
+    server = f"pg-turnstile-{suffix or 'abc123def456g'}"
+    results = iter(["false\n", "true\n", "pg-unrelated-example\n", "true\n", f"{server}\n"])
+
+    def run(command: Sequence[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+        assert command[command.index("--subscription") + 1] == "subscription"
+        assert "turnstile-test" in command
+        return subprocess.CompletedProcess(command, 0, stdout=next(results))
+
+    monkeypatch.setattr(runner, "run", run)
+
+    require_new_postgres_target(runner, inputs)  # No target resource group.
+    require_new_postgres_target(runner, inputs)  # Existing group with unrelated resources.
+    with pytest.raises(DeploymentError, match="server already exists but deployment outputs"):
+        require_new_postgres_target(runner, inputs)
 
 
 def test_flex_preflight_accepts_registered_supported_region(
@@ -825,35 +898,302 @@ def test_observer_health_gate_allows_slow_container_start(
     assert calls == [("https://observer.example.test", 1800)]
 
 
-def test_owner_login_retries_transient_http_failure(
-    monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize(
+    ("failure", "error_message"),
+    [
+        (None, None),
+        ("disabled", "Organization management is unavailable"),
+        ("permissions", "permission-management: HTTP 503"),
+    ],
+)
+def test_owner_login_verifies_directory_using_same_session(
+    monkeypatch: pytest.MonkeyPatch, failure: str | None, error_message: str | None
 ) -> None:
-    responses: list[object] = [
-        urllib.error.URLError("app restarting"),
-        json.dumps(
-            {
-                "email": "owner@example.com",
-                "role": "owner",
-                "method": "password",
-            }
-        ).encode(),
-    ]
+    paths: list[str] = []
 
-    def open_request(*_: object) -> bytes:
-        response = responses.pop(0)
-        if isinstance(response, Exception):
-            raise response
-        assert isinstance(response, bytes)
-        return response
+    def handle(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        paths.append(path)
+        if path == "/api/v1/auth/login":
+            if len(paths) == 1:
+                raise httpx.ConnectError("app restarting", request=request)
+            return httpx.Response(
+                200,
+                headers={"Set-Cookie": "session=test; Path=/; Secure; HttpOnly"},
+                json={"email": "owner@example.com", "role": "owner", "method": "password"},
+            )
+        assert request.headers.get("cookie") == "session=test"
+        if path == "/api/v1/organization-management/capabilities":
+            return httpx.Response(
+                200,
+                json={
+                    "available": failure != "disabled",
+                    "can_read": True,
+                    "can_manage_organizations": True,
+                    "directory_version": 1,
+                },
+            )
+        if path == "/api/v1/organization-management/organizations":
+            return httpx.Response(200, json=[])
+        assert path == "/api/v1/permission-management"
+        if failure == "permissions":
+            return httpx.Response(503, json={"detail": "Directory upgrade has not been activated"})
+        return httpx.Response(200, json={"download_policy_available": True, "groups": {}})
 
-    monkeypatch.setattr("scripts.deploy._open_without_proxy", open_request)
+    client = httpx.Client(
+        base_url="https://api.example.test", transport=httpx.MockTransport(handle)
+    )
+    monkeypatch.setattr("scripts.deploy.httpx.Client", lambda **_: client)
     monkeypatch.setattr("scripts.deploy.time.sleep", lambda _: None)
 
-    verify_owner_login(
-        "https://api.example.test", "owner@example.com", "secret", timeout_seconds=10
-    )
+    def verify() -> None:
+        verify_owner_login(
+            "https://api.example.test", "owner@example.com", "secret", timeout_seconds=10,
+            directory_settings={
+                "DIRECTORY_SOURCE": "database", "ORGANIZATION_MANAGEMENT_ENABLED": "true"
+            },
+        )
 
-    assert responses == []
+    if error_message:
+        with pytest.raises(DeploymentError, match=error_message):
+            verify()
+    else:
+        verify()
+
+    assert paths[:3] == [
+        "/api/v1/auth/login",
+        "/api/v1/auth/login",
+        "/api/v1/organization-management/capabilities",
+    ]
+    if failure == "disabled":
+        assert len(paths) == 3
+    else:
+        assert paths[3:] == [
+            "/api/v1/organization-management/organizations",
+            "/api/v1/permission-management",
+        ]
+
+
+@pytest.fixture
+def apim_registration() -> ApimTargetTopology:
+    profile = "00000000-0000-4000-8000-000000000001"
+    principal = "00000000-0000-4000-8000-000000000002"
+    subscription = "00000000-0000-4000-8000-000000000003"
+    tenant = "00000000-0000-4000-8000-000000000004"
+    deployment = "00000000-0000-4000-8000-000000000005"
+    resource_id = (
+        f"/subscriptions/{subscription}/resourceGroups/rg"
+        "/providers/Microsoft.ApiManagement/service/apim-test"
+    )
+    management_endpoint = f"https://management.azure.com{resource_id}"
+    gateway_endpoint = "https://apim-test.azure-api.net/turnstile/llm"
+    return ApimTargetTopology.model_validate({
+        "target": {
+            "gateway_profile_id": profile,
+            "arm_resource_id": resource_id,
+            "tenant_id": tenant,
+            "subscription_id": subscription,
+            "resource_group": "rg",
+            "service_name": "apim-test",
+            "api_id": "turnstile-llm",
+            "api_path": "turnstile/llm",
+            "service_tier": "StandardV2",
+            "tier_family": "v2",
+            "service_location": "Southeast Asia",
+            "principal_id": principal,
+            "probe_subscription_id": "probe",
+            "ownership_mode": "adopted",
+            "drift_state": "in_sync",
+        },
+        "management_endpoint": management_endpoint,
+        "gateway_endpoint": gateway_endpoint,
+        "deployments": [{
+            "deployment": {
+                "id": deployment,
+                "apim_target_id": profile,
+                "native_gateway_id": "managed",
+                "kind": "managed",
+                "display_name": "Managed Gateway",
+                "endpoint_url": gateway_endpoint,
+                "hosting_mode": "azure_managed",
+                "lifecycle_ownership": "external",
+            },
+            "configuration_endpoint": management_endpoint,
+        }],
+        "configuration_endpoint": management_endpoint,
+        "connection_state": "connected",
+        "self_hosted_gateway_count": 0,
+        "published_model_count": 0,
+    })
+
+
+@pytest.mark.parametrize(
+    ("scenario", "register_missing", "methods", "error"),
+    [
+        ("registered", True, ["GET"], None),
+        ("missing", False, ["GET"], "registration missing"),
+        ("missing", True, ["GET", "POST", "GET"], None),
+        ("lost_response", True, ["GET", "POST", "GET"], None),
+        ("failed_registration", True, ["GET", "POST", "GET"], "readback after HTTP 502"),
+        ("wrong_api", True, ["GET"], "conflicts with the deployed APIM identity"),
+        ("missing_gateway", True, ["GET"], "missing its matching Managed Gateway"),
+    ],
+)
+def test_apim_registration_gate(
+    apim_registration: ApimTargetTopology, scenario: str, register_missing: bool,
+    methods: list[str], error: str | None,
+) -> None:
+    item = apim_registration.model_dump(mode="json")
+    target = ApimTargetWrite.model_validate({
+        "gateway_profile_id": item["target"]["gateway_profile_id"],
+        "name": item["target"]["service_name"],
+        "management_endpoint": item["management_endpoint"],
+        "tenant_id": item["target"]["tenant_id"],
+        "subscription_id": item["target"]["subscription_id"],
+        "resource_group": item["target"]["resource_group"],
+        "service_name": item["target"]["service_name"],
+        "api_id": item["target"]["api_id"],
+        "gateway_endpoint": item["gateway_endpoint"],
+        "dashboard_subscription_id": "dashboard",
+        "probe_subscription_id": item["target"]["probe_subscription_id"],
+    })
+    if scenario == "registered":
+        existing_profile_id = "00000000-0000-4000-8000-000000000006"
+        item["target"]["gateway_profile_id"] = existing_profile_id
+        item["deployments"][0]["deployment"]["apim_target_id"] = existing_profile_id
+    elif scenario == "wrong_api":
+        item["target"]["api_id"] = "other-api"
+    elif scenario == "missing_gateway":
+        item["deployments"] = []
+    actual_methods: list[str] = []
+    registered = scenario in {"registered", "wrong_api", "missing_gateway"}
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        nonlocal registered
+        assert request.url.path == "/api/v1/model-management/apim-targets"
+        actual_methods.append(request.method)
+        if request.method == "POST":
+            assert json.loads(request.content) == target.model_dump(mode="json")
+            if scenario == "failed_registration":
+                return httpx.Response(502)
+            registered = True
+            if scenario == "lost_response":
+                raise httpx.ReadTimeout("response lost", request=request)
+            return httpx.Response(201)
+        return httpx.Response(200, json={
+            "items": [item] if registered else [],
+            "total": int(registered),
+            "inventory_sync_available": True,
+            "resource_lifecycle_available": True,
+        })
+
+    with httpx.Client(
+        base_url="https://api.example.test", transport=httpx.MockTransport(handle)
+    ) as client:
+        def verify() -> None:
+            actual = verify_apim_registration(
+                client, target, str(apim_registration.target.principal_id),
+                register_missing=register_missing,
+            )
+            assert str(actual.target.gateway_profile_id) == item["target"]["gateway_profile_id"]
+
+        if error is None:
+            verify()
+        else:
+            with pytest.raises(DeploymentError, match=error):
+                verify()
+    assert actual_methods == methods
+
+
+@pytest.mark.parametrize(
+    ("status", "installations", "error"),
+    [
+        (409, {}, "has no installed model publication program"),
+        (503, {}, "returned HTTP 503"),
+        (200, {"current_installation": {"model_additions_enabled": False}}, "not ready"),
+        (200, {"current_installation": {"model_additions_enabled": True}}, None),
+        (200, {"installation": {"model_additions_enabled": True}}, None),
+        (200, {"registration": {
+            "previous_publication_id": "different",
+            "previous_installation_sha256": "a" * 64,
+            "installation": {"model_additions_enabled": True},
+        }}, "not ready"),
+    ],
+)
+def test_apim_model_publication_readiness(
+    apim_registration: ApimTargetTopology, status: int, installations: dict[str, object],
+    error: str | None,
+) -> None:
+    profile_id = apim_registration.target.gateway_profile_id
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        assert request.method == "GET"
+        assert request.url.path == (
+            f"/api/v1/model-management/gateways/{profile_id}/program-upgrades/preview"
+        )
+        return httpx.Response(status, json={
+            "previous_publication_id": "00000000-0000-4000-8000-000000000002",
+            "previous_installation_sha256": "a" * 64,
+            **installations,
+        })
+
+    with httpx.Client(
+        base_url="https://api.example.test", transport=httpx.MockTransport(handle)
+    ) as client:
+        if error is None:
+            verify_apim_model_publication(client, apim_registration)
+        else:
+            with pytest.raises(DeploymentError, match=error):
+                verify_apim_model_publication(client, apim_registration)
+
+
+@pytest.mark.parametrize(
+    ("expected", "error"),
+    [
+        (["gpt-example", "image-example"], None),
+        (
+            ["missing", "disabled", "registry-only"],
+            "missing or disabled in Turnstile: missing, disabled.*"
+            "missing from APIM catalog: registry-only",
+        ),
+    ],
+)
+def test_verify_expected_model_deployments(
+    apim_registration: ApimTargetTopology, expected: list[str], error: str | None,
+) -> None:
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        assert request.method == "GET"
+        if request.url.host == "api.example.test":
+            assert request.url.path == "/api/v1/model-management"
+            assert "Ocp-Apim-Subscription-Key" not in request.headers
+            return httpx.Response(200, json={"models": [
+                {"upstream_model_id": deployment, "model_key": alias, "enabled": enabled}
+                for deployment, alias, enabled in (
+                    ("GPT-Example", "test-chat-alias", True),
+                    ("image-example", "test-image-alias", True),
+                    ("disabled", "disabled-alias", False),
+                    ("registry-only", "registry-only-alias", True),
+                )
+            ]})
+        assert request.url == f"{apim_registration.gateway_endpoint}/v1/models"
+        assert request.headers["Ocp-Apim-Subscription-Key"] == "dashboard-key"
+        return httpx.Response(200, json={"data": [
+            {"id": "test-chat-alias"}, {"id": "test-image-alias"}, {"id": "disabled-alias"},
+        ]})
+
+    with httpx.Client(
+        base_url="https://api.example.test", transport=httpx.MockTransport(handle),
+    ) as client, httpx.Client(transport=httpx.MockTransport(handle)) as gateway_client:
+        if error is None:
+            verify_expected_model_deployments(
+                client, gateway_client, apim_registration, "dashboard-key", expected,
+            )
+        else:
+            with pytest.raises(DeploymentError, match=error):
+                verify_expected_model_deployments(
+                    client, gateway_client, apim_registration, "dashboard-key", expected,
+                )
 
 
 def test_linux_dependency_command_uses_pinned_target_platform(tmp_path: Path) -> None:
@@ -1086,6 +1426,81 @@ def test_rerun_checks_apim_upgrade_before_secrets_or_packages(
         execute(arguments, CommandRunner())
 
 
+@pytest.mark.parametrize("action", ["plan", "deploy"])
+def test_first_install_requires_explicit_directory_mode_before_azure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, action: str
+) -> None:
+    arguments = build_parser().parse_args(
+        [
+            action,
+            "--subscription", "subscription",
+            "--parameters", str(_parameters(tmp_path / "parameters.json")),
+            "--state", str(tmp_path / "state.json"),
+        ]
+    )
+    monkeypatch.setattr(
+        "scripts.deploy.require_prerequisites", lambda *_: pytest.fail("Azure must not be called")
+    )
+
+    with pytest.raises(DeploymentError, match="Set directoryEmptyInitializationAllowed"):
+        execute(arguments, CommandRunner())
+
+
+@pytest.mark.parametrize("active", [True, False])
+def test_rerun_with_fresh_parameter_preserves_active_directory_or_requires_upgrade(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, active: bool,
+) -> None:
+    from scripts import deploy
+
+    path = _parameters(tmp_path / "parameters.json")
+    document = json.loads(path.read_text(encoding="utf-8"))
+    document["parameters"]["directoryEmptyInitializationAllowed"] = {"value": True}
+    path.write_text(json.dumps(document), encoding="utf-8")
+    arguments = build_parser().parse_args(
+        ["plan", "--subscription", "subscription", "--parameters", str(path)]
+    )
+    monkeypatch.setattr(deploy, "require_prerequisites", lambda *_: None)
+    monkeypatch.setattr(deploy, "validate_source_snapshot", lambda *_: None)
+    outputs = {
+        "apiName": "api", "controlPlaneFunctionName": "control",
+        "gatewayApiPath": "https://apim.example.test/llm", "webAppUrl": "https://observer.test",
+        "adapterKeyNamedValueName": "observer-key",
+    }
+    monkeypatch.setattr(deploy, "load_saved_outputs", lambda *_: outputs)
+    monkeypatch.setattr(deploy, "gateway_upgrade", lambda *_: None)
+    app_settings = {
+        "DIRECTORY_SOURCE": "database" if active else "legacy",
+        "ORGANIZATION_MANAGEMENT_ENABLED": str(active).lower(),
+        "DIRECTORY_EMPTY_INITIALIZATION_ALLOWED": "false",
+        "DIRECTORY_EXPECTED_CORE_DIGEST": core_runtime_digest() if active else "",
+    }
+    settings = {
+        "api": app_settings, "telemetry": app_settings, "control-plane": app_settings,
+    }
+    monkeypatch.setattr(deploy, "current_directory_runtime_settings", lambda *_: settings)
+    material = deploy.SecretMaterial({"apimSubscriptionKey": "test-key"}, None)
+    monkeypatch.setattr(deploy, "load_or_create_secret_material", lambda *_, **__: material)
+    planned: list[Mapping[str, object]] = []
+
+    def preview(*args: object) -> None:
+        params = args[3]
+        assert isinstance(params, dict)
+        planned.append(params["parameters"])
+
+    monkeypatch.setattr(deploy, "what_if_resource_group", preview)
+    monkeypatch.setattr(deploy, "deployment_parameters", lambda *_, **__: pytest.fail(
+        "An existing environment must not generate bootstrap parameters"
+    ))
+
+    if active:
+        execute(arguments, CommandRunner())
+        assert planned[0]["currentApiSettings"] == {"value": app_settings}
+    else:
+        with pytest.raises(DeploymentError, match="Existing installations require a reviewed"):
+            execute(arguments, CommandRunner())
+        assert not planned
+
+
 def test_repository_parameter_example_and_generated_documents_match_bicep(
     tmp_path: Path,
 ) -> None:
@@ -1145,6 +1560,10 @@ def test_repository_parameter_example_and_generated_documents_match_bicep(
     )
 
     assert set(root_document["parameters"]) <= root_declared
+    assert root_document["parameters"]["directoryEmptyInitializationAllowed"]["value"] is True
+    assert re.fullmatch(
+        r"[a-f0-9]{64}", root_document["parameters"]["directoryExpectedCoreDigest"]["value"]
+    )
     assert set(observer_document["parameters"]) <= observer_declared
     assert set(release_document["parameters"]) <= release_declared
     assert release_document["parameters"]["currentApiSettings"]["value"] == {

@@ -37,6 +37,34 @@ resource apimNsg 'Microsoft.Network/networkSecurityGroups@2024-05-01' = {
           destinationPortRange: '3443'
         }
       }
+      {
+        name: 'apim-load-balancer'
+        properties: {
+          priority: 120
+          direction: 'Inbound'
+          access: 'Allow'
+          protocol: 'Tcp'
+          sourceAddressPrefix: 'AzureLoadBalancer'
+          sourcePortRange: '*'
+          destinationAddressPrefix: 'VirtualNetwork'
+          destinationPortRange: '6390'
+          description: 'Allow Azure API Management infrastructure load balancer health probes'
+        }
+      }
+      {
+        name: 'apim-traffic-manager'
+        properties: {
+          priority: 130
+          direction: 'Inbound'
+          access: 'Allow'
+          protocol: 'Tcp'
+          sourceAddressPrefix: 'AzureTrafficManager'
+          sourcePortRange: '*'
+          destinationAddressPrefix: 'VirtualNetwork'
+          destinationPortRange: '443'
+          description: 'Allow Azure Traffic Manager gateway health probes'
+        }
+      }
     ] : []
   }
 }

@@ -165,6 +165,9 @@ param entraClientId string = ''
 @description('Exact email domains allowed to sign in through Microsoft Entra.')
 param entraAllowedEmailDomains array = []
 
+@description('Entra directory IDs accepted for web sign-in. A single entry selects the SPA tenant authority.')
+param entraAllowedTenantIds array = []
+
 @description('Email address for the first password Owner created only when the user table is empty.')
 param bootstrapOwnerEmail string
 
@@ -295,6 +298,7 @@ module dataPlane 'modules/data-plane.bicep' = {
     gatewayApplicationDefaultTokensPerMinute: gatewayApplicationDefaultTokensPerMinute
     entraClientId: entraClientId
     entraAllowedEmailDomains: entraAllowedEmailDomains
+    entraAllowedTenantIds: entraAllowedTenantIds
     bootstrapOwnerEmail: bootstrapOwnerEmail
     bootstrapOwnerPasswordHash: bootstrapOwnerPasswordHash
     directoryEmptyInitializationAllowed: directoryEmptyInitializationAllowed
@@ -447,6 +451,7 @@ output apimName string = effectiveApimName
 output apimResourceGroupName string = effectiveApimResourceGroupName
 output apimPrincipalId string = effectiveApimPrincipalId
 output apimApiId string = apimApiId
+output apimDashboardSubscriptionId string = apimDashboardSubscriptionId
 output apimProbeSubscriptionId string = apimProbeSubscriptionId
 output apiPrincipalId string = dataPlane.outputs.apiPrincipalId
 output runtimeDiagnosticScope string = runtimeDiagnosticRbac.outputs.probeScope

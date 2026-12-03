@@ -38,28 +38,15 @@ const AuthContext: Context<AuthContextValue | null> =
   import.meta.hot?.data.authContext ?? createContext<AuthContextValue | null>(null)
 if (import.meta.hot) import.meta.hot.data.authContext = AuthContext
 
-/** The client id is a public identifier -- it travels in every authorize URL.
- *
- *  There is no tenant id here on purpose. The authority is `/organizations`,
- *  which admits any work or school account from any tenant. Pinning
- *  it to the tenant that owns the app registration is what produced "Selected user account
- *  does not exist in tenant 'Default Directory'": the registration and the people signing
- *  in live in different tenants, which is the normal case here rather than a mistake.
- *
- *  What keeps this from meaning "anyone with a Microsoft work account" is the backend: it
- *  verifies the signature, requires `aud` to be this client, requires the issuer to match
- *  the token's own tenant, and then admits only the configured mail domains. That last
- *  check is the actual authorization gate, which is why it is an exact domain comparison
- *  and not a substring.
- *
- *  Keep it in step with `entra_client_id` on the backend: that is what `aud` is
- *  checked against, and a mismatch fails every Microsoft sign-in. */
+// Match the backend token audience. A single-tenant registration uses its tenant
+// authority, while multi-tenant registrations use the work or school authority.
 const ENTRA_CLIENT_ID = import.meta.env.VITE_ENTRA_CLIENT_ID?.trim() ?? ""
+const ENTRA_TENANT = import.meta.env.VITE_ENTRA_TENANT_ID?.trim() || "organizations"
 
 const msalConfig: Configuration = {
   auth: {
     clientId: ENTRA_CLIENT_ID || "00000000-0000-0000-0000-000000000000",
-    authority: "https://login.microsoftonline.com/organizations",
+    authority: `https://login.microsoftonline.com/${ENTRA_TENANT}`,
     // `window.location.origin` rather than a constant so one registration covers
     // localhost, test and production. Each origin still has to be listed in the app
     // registration, but the code does not need to know which one it is running as.
